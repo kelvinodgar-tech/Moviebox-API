@@ -17,6 +17,28 @@ node server.js          # http://localhost:3000
 The same endpoints also run as Vercel serverless functions from `api/` - see
 [Deploying](#deploying).
 
+## Bootstrap security
+
+The MovieBox backend added a security check in front of its stream endpoints.
+Plain HTTP clients either get blocked or receive a short placeholder video (an
+app upgrade notice of about 23 seconds) instead of the real episode. To resolve
+real streams you now need a real browser to pass that bootstrap: install
+Chromium with Playwright in this project and load one play page in a headless
+session. After the pass, the session answers the play endpoint with the real
+files (360P to 1080P) and unlocks the caption list for that episode.
+
+```bash
+npm i playwright
+npx playwright install chromium
+```
+
+Catalog endpoints (`/api/search`, `/api/trending`, `/api/details`) keep working
+without a browser. `/api/movie`, `/api/tv`, `/api/subtitles` and the
+`qualities` rows of `/api/episode-matrix` need the bootstrap pass to return
+real data; without it they answer with the placeholder file, an empty list, or
+a 404 for the stream side. The Python scraper in `tools/` talks plain HTTP, so
+its stream resolution is subject to the same limit.
+
 ## Endpoints
 
 | Method | Path | Returns |
@@ -260,6 +282,10 @@ curl "http://localhost:3000/api/episode-matrix?id=oppenheimer-Akh5Nrwl7o"
 - **Rate limits are real.** The `/play` backend allows ~1 successful call per
   2-3 minutes per IP; hammering returns empty results. Wait and retry. On a
   shared host everyone shares one egress IP.
+- **The new bootstrap check gates streams.** See
+  [Bootstrap security](#bootstrap-security): stream endpoints need a real
+  browser (Chromium via Playwright) to pass it, otherwise you get a short
+  placeholder notice video instead of the episode.
 - **Signed URLs expire.** Video links live for a few hours, subtitle links
   for days. Store `detailPath` values (they are stable) and re-resolve when
   needed.
