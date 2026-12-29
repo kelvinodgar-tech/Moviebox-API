@@ -17,27 +17,30 @@ node server.js          # http://localhost:3000
 The same endpoints also run as Vercel serverless functions from `api/` - see
 [Deploying](#deploying).
 
-## Bootstrap security
+## Stream resolution
 
-The MovieBox backend added a security check in front of its stream endpoints.
-Plain HTTP clients either get blocked or receive a short placeholder video (an
-app upgrade notice of about 23 seconds) instead of the real episode. To resolve
-real streams you now need a real browser to pass that bootstrap: install
-Chromium with Playwright in this project and load one play page in a headless
-session. After the pass, the session answers the play endpoint with the real
-files (360P to 1080P) and unlocks the caption list for that episode.
+The web backend (`h5-api.aoneroom.com`) serves plain HTTP clients a short
+placeholder video (an app upgrade notice of about 23 seconds) instead of the
+real streams. This API therefore resolves streams through the backend's
+mobile API (`api6.aoneroom.com` and siblings), which signs every request
+with a visitor token plus a small header set - no browser or headless
+session needed. `lib/mobile.js` implements the signing.
 
-```bash
-npm i playwright
-npx playwright install chromium
-```
+Two lanes are used per request:
 
-Catalog endpoints (`/api/search`, `/api/trending`, `/api/details`) keep working
-without a browser. `/api/movie`, `/api/tv`, `/api/subtitles` and the
-`qualities` rows of `/api/episode-matrix` need the bootstrap pass to return
-real data; without it they answer with the placeholder file, an empty list, or
-a 404 for the stream side. The Python scraper in `tools/` talks plain HTTP, so
-its stream resolution is subject to the same limit.
+- the **resource** lane returns direct MP4 files, one per resolution
+  (360P/480P/1080P where uploaded), and keys the caption list
+- the **play info** lane returns adaptive DASH manifests as a fallback for
+  titles whose resource lane is empty
+
+One header detail when you fetch a returned file yourself: the resource
+CDN (`bcdn*.hakunaymatata.com/resource/...`) serves its files to the
+Android app user agent and refuses requests carrying the moviebox
+Referer - send the app UA and no Referer (see `lib/mobile.js` for the
+exact strings).
+
+Catalog endpoints (`/api/search`, `/api/trending`, `/api/details`) use the
+web backend directly and need nothing special.
 
 ## Endpoints
 
@@ -275,17 +278,18 @@ curl "http://localhost:3000/api/episode-matrix?id=oppenheimer-Akh5Nrwl7o"
 
 ## Things to know
 
-- **Video URLs need a Referer.** The MP4 links on
-  `bcdnxw.hakunaymatata.com` are signed, but the CDN also checks the referer:
-  send `Referer: https://movieboxonline.net/` when fetching them or you get
-  429. Subtitle URLs have no such check.
-- **Rate limits are real.** The `/play` backend allows ~1 successful call per
-  2-3 minutes per IP; hammering returns empty results. Wait and retry. On a
-  shared host everyone shares one egress IP.
-- **The new bootstrap check gates streams.** See
-  [Bootstrap security](#bootstrap-security): stream endpoints need a real
-  browser (Chromium via Playwright) to pass it, otherwise you get a short
-  placeholder notice video instead of the episode.
+- **Resource files need the app user agent.** The MP4 links on
+  `bcdn*.hakunaymatata.com/resource/...` are signed, but the CDN serves
+  them to the Android app user agent and refuses requests carrying the
+  moviebox Referer (428/429). Send the app UA and no Referer - the exact
+  strings are in `lib/mobile.js`. Subtitle URLs have no such check.
+- **Rate limits are real.** The web `/play` backend allows ~1 successful
+  call per 2-3 minutes per IP; the mobile resource lane is more generous
+  but still worth pacing. On a shared host everyone shares one egress IP.
+- **The web backend gates plain clients.** Stream endpoints on
+  `h5-api.aoneroom.com` answer plain HTTP clients with a short placeholder
+  notice video; this API resolves through the mobile API instead (see
+  [Stream resolution](#stream-resolution)) so no browser is needed.
 - **Signed URLs expire.** Video links live for a few hours, subtitle links
   for days. Store `detailPath` values (they are stable) and re-resolve when
   needed.
