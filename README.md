@@ -74,9 +74,12 @@ use it with the other endpoints. For movies, omit `season`/`episode`.
 ### GET /api/search?q=...&limit=20&page=1
 
 Searches movies and TV shows by title. Results come from movieboxonline.net's
-own search backend, in the site's own relevance order. The response also
-carries `total` (full hit count), `hasMore`, and `suggestions` ("try also"
-words). A page-scrape fallback kicks in if the search backend is unreachable.
+own search backend, in the site's own relevance order, MERGED with the mobile
+backend's search (the `source` field says which lanes answered). The two
+backends prune different titles, so a franchise that one index refuses to
+return is often right there in the other. The response also carries `total`
+(full hit count), `hasMore`, and `suggestions` ("try also" words). A
+page-scrape fallback kicks in if the web backend is unreachable.
 
 ```bash
 curl "http://localhost:3000/api/search?q=one+piece&limit=3"
