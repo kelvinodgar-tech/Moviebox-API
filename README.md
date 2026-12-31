@@ -21,23 +21,27 @@ The same endpoints also run as Vercel serverless functions from `api/` - see
 
 The web backend (`h5-api.aoneroom.com`) serves plain HTTP clients a short
 placeholder video (an app upgrade notice of about 23 seconds) instead of the
-real streams. This API therefore resolves streams through the backend's
-mobile API (`api6.aoneroom.com` and siblings), which signs every request
-with a visitor token plus a small header set - no browser or headless
-session needed. `lib/mobile.js` implements the signing.
+real streams. Three lanes are used per request, in this order:
 
-Two lanes are used per request:
-
-- the **resource** lane returns direct MP4 files, one per resolution
-  (360P/480P/1080P where uploaded), and keys the caption list
+- the **web play** lane first: the player shaped request that unlocks every
+  quality free (1080P/2160P included, no vipLocked entries). The full recipe
+  is in [VIP quality unlock](#vip-quality-unlock-the-web-play-lane);
+  `lib/webplay.js` implements it
+- the **resource** lane through the backend's mobile API
+  (`api6.aoneroom.com` and siblings), which signs every request with a
+  visitor token plus a small header set - no browser or headless session
+  needed. `lib/mobile.js` implements the signing. It returns direct MP4
+  files, one per resolution (360P/480P/1080P where uploaded), and keys the
+  caption list
 - the **play info** lane returns adaptive DASH manifests as a fallback for
-  titles whose resource lane is empty
+  titles whose other lanes are empty
 
 One header detail when you fetch a returned file yourself: the resource
 CDN (`bcdn*.hakunaymatata.com/resource/...`) serves its files to the
 Android app user agent and refuses requests carrying the moviebox
 Referer - send the app UA and no Referer (see `lib/mobile.js` for the
-exact strings).
+exact strings). Files outside `/resource/` want the `moviebox01.com`
+Referer/Origin instead.
 
 Catalog endpoints (`/api/search`, `/api/trending`, `/api/details`) use the
 web backend directly and need nothing special.
@@ -279,13 +283,58 @@ curl "http://localhost:3000/api/subtitles?id=oppenheimer-Akh5Nrwl7o"
 curl "http://localhost:3000/api/episode-matrix?id=oppenheimer-Akh5Nrwl7o"
 ```
 
+## VIP quality unlock (the web play lane)
+
+The play endpoint of the web backend decides per REQUEST which quality
+rows are free: the JSON answer carries `vipLocked` flags per stream plus a
+`freeNum` counter, and both flip based purely on the request shape - no
+account, no Bearer token. Two findings drive `lib/webplay.js`:
+
+1. **`X-Vip-Restrict: 0` versus 1.** Sending `X-Vip-Restrict: 1` is what
+   MAKES the backend mark entries vipLocked. The same title, same episode,
+   same token: with `0` every entry comes back free (freeNum 999, zero
+   locked rows, 1080P and 2160P included); with `1` the high resolution rows
+   flip to locked.
+2. **The player header set unlocks the full list.** The query must carry
+   `seep=all` (and `streamSignType=1`), plus the three `x-fetch*` headers
+   the web player sends - each ending with ONE non breaking space (U+00A0):
+
+   ```js
+   {
+     "x-fetc-url":    "h5sec\u00a0",
+     "x-fetch-thief": "everyday\u00a0",
+     "x-fetch-thief1": "everyday1\u00a0",
+     "X-Vip-Restrict": "0",
+   }
+   ```
+
+   Without the trailing non breaking spaces the lane answers the short
+   placeholder list even with `seep=all` present.
+
+One more rule the endpoint enforces: the `Referer` must be a detail page of
+the SAME `detailPath` requested in the query
+(`https://moviebox01.com/detail/<detailPath>`). A referer pointing at a
+different subject still returns HTTP 200 - with zero streams, so the check
+is easy to miss.
+
+`lib/webplay.js` implements the full recipe with bounded retries (a rate
+limited answer is a 200 with zero streams; one spaced retry separates that
+from a language with no files). The `movie` and `tv` endpoints use it as
+their first lane and report `"source": "webplay"` in the answer.
+
 ## Things to know
 
 - **Resource files need the app user agent.** The MP4 links on
   `bcdn*.hakunaymatata.com/resource/...` are signed, but the CDN serves
   them to the Android app user agent and refuses requests carrying the
   moviebox Referer (428/429). Send the app UA and no Referer - the exact
-  strings are in `lib/mobile.js`. Subtitle URLs have no such check.
+  strings are in `lib/mobile.js` and `proxy.js`. Subtitle URLs have no
+  such check.
+- **Non-resource CDN files want the moviebox01 origin.** Files outside
+  `/resource/` (the `/bt/` pool on `bcdn*.hakunaymatata.com` and friends)
+  answer the `moviebox01.com` Referer/Origin and 429 the older
+  `movieboxonline.net` referer on some edges. `proxy.js` sends the right
+  pair per file kind.
 - **Rate limits are real.** The web `/play` backend allows ~1 successful
   call per 2-3 minutes per IP; the mobile resource lane is more generous
   but still worth pacing. On a shared host everyone shares one egress IP.
@@ -301,8 +350,10 @@ curl "http://localhost:3000/api/episode-matrix?id=oppenheimer-Akh5Nrwl7o"
 - **CAM copies are flagged.** A title like `"Forgotten Island[CAM]"` is a
   camcorder recording: the marker stays in `title`, `isCam` is `true`, and
   the per-quality `filename` keeps the marker for downloads.
-- **1080P**: free via the `play` source, VIP-locked via the `download`
-  fallback. The `vipLocked` flag marks the difference.
+- **1080P and 2160P**: free through the web play lane (`"source":
+  "webplay"`, see [VIP quality unlock](#vip-quality-unlock-the-web-play-lane)).
+  The `vipLocked` flag stays on the rows of the other lanes so clients can
+  tell them apart.
 
 ## Python scraper
 

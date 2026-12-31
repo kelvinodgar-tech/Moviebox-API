@@ -93,7 +93,7 @@
 //      the status route reports both since-boot and lifetime numbers.
 //
 // v6 additions (verified chunked serving - merged from the undeployed v5
-// chunk engine after the CF-worker front was removed by owner directive):
+// chunk engine once the CF-worker front was dropped):
 //   Live diagnosis (2026-09-24, prior session): the CDN INTERMITTENTLY
 //   answers an open-ended ranged request (bytes=X-) with perfect headers
 //   (206, correct Content-Range and Content-Length) but a body whose bytes
@@ -113,7 +113,7 @@
 //       re-request hits the v5 server-side renew BEFORE any byte is served.
 //
 // v7 additions (long-pause reliability + HTTPS origins):
-//   1) RENEW_TTL 72h -> 14 days. The owner's failure mode: a download left
+//   1) RENEW_TTL 72h -> 14 days. Failure mode seen live: a download left
 //      paused for DAYS resumed into a dead token ("bad token" 400) and could
 //      never complete - the partial file then gets watched as a corrupt
 //      movie. A renewable window of two weeks covers every realistic pause;
@@ -138,7 +138,11 @@ import crypto from "node:crypto";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
-const SITE = "https://movieboxonline.net";
+const SITE = "https://moviebox01.com";
+/* the Android app identity the /resource/ CDN files are served to (a
+ * browser shaped request, or any request carrying the site Referer,
+ * answers 428/429 there) */
+const APP_UA = "com.community.oneroom/50020120 (Linux; U; Android 13; en_US; 23078RKD5C; Build/TQ2A.230405.003; Cronet/135.0.7012.3)";
 const HOME = process.env.RENEW_ORIGIN || ""; // calling-site origin (env): /go auto-return target + renew-redirect base
 const BRAND = process.env.RELAY_BRAND || "File Relay"; // /go landing brand; the last word gets the accent color
 const UA =
@@ -536,23 +540,43 @@ function parseContentRange(cr) {
   return { start, end, total };
 }
 
-/** One upstream fetch with the 403/429 referer retry baked in. */
+/** One upstream fetch with the referer and user agent rules the CDN pool
+ *  now enforces, plus the 403/429 retry ladder.
+ *  - /resource/ files: served to the Android app user agent only, and ONLY
+ *    when the request carries no site Referer/Origin (the app never sends
+ *    one - the same app UA WITH a Referer also 429s).
+ *  - every other CDN file: the browser shape with the current site origin
+ *    as Referer/Origin. */
 async function fetchUpstream(target, rangeHeader, playReferer, controller) {
+  let u;
+  try { u = new URL(target); } catch { u = null; }
+  const isResourceFile = !!(u && u.pathname.startsWith("/resource/"));
   const headers = {
-    "User-Agent": UA,
+    "User-Agent": isResourceFile ? APP_UA : UA,
     Accept: "*/*",
-    Referer: playReferer,
     // v6: callers always pass a BOUNDED range (open-ended ranges are the
     // corruption vector this engine exists to avoid).
     Range: rangeHeader || "bytes=0-",
   };
+  if (!isResourceFile) {
+    headers.Referer = playReferer;
+  }
   let up = await fetch(target, { headers, redirect: "follow", signal: controller.signal });
-  if ((up.status === 403 || up.status === 429) && playReferer !== `${SITE}/`) {
+  const canRetry = up.status === 403 || up.status === 429;
+  if (canRetry && (isResourceFile || playReferer !== `${SITE}/`)) {
     try {
       await up.arrayBuffer();
     } catch {}
+    const retryHeaders = { ...headers };
+    if (isResourceFile) {
+      // resource files never carry a referer (the app sends none): a plain
+      // retry covers the transient burst 429s
+      delete retryHeaders.Referer;
+    } else {
+      retryHeaders.Referer = `${SITE}/`;
+    }
     up = await fetch(target, {
-      headers: { ...headers, Referer: `${SITE}/` },
+      headers: retryHeaders,
       redirect: "follow",
       signal: controller.signal,
     });
@@ -570,7 +594,7 @@ async function fetchUpstream(target, rangeHeader, playReferer, controller) {
  * abandoned in-flight next() is harmlessly superseded: the caller treats the
  * body as ended and re-fetches the missing tail on a fresh connection, so no
  * byte is ever served twice or lost. */
-const IDLE = Symbol("pf-idle");
+const IDLE = Symbol("idle");
 function idleReader(it, idleMs) {
   let pending = null;
   return async function next() {
